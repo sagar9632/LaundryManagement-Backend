@@ -16,7 +16,10 @@ dotenv.config();
 const app = express();
 
 app.use(cors({
-    origin: "http://localhost:5173"
+    origin: [
+        "http://localhost:5173",
+        "http://192.168.20.54:5173"
+    ]
 }));
 
 app.use(express.json());
@@ -52,6 +55,6 @@ app.get("/api/health", async (req, res) => {
 
 const PORT = process.env.PORT || 5000;
 
-app.listen(PORT, () => {
+app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);
 });
