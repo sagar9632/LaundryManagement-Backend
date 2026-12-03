@@ -9,9 +9,11 @@ import {
   deleteService,
   deleteServiceRate
 } from "../controllers/serviceController.js";
-
 const router = express.Router();
-
+router.use(authenticateToken);
+import { authorizeRoles } from "../middleware/roleMiddleware.js";
+import { authenticateToken } from "../middleware/authMiddleware.js";
+router.use(authorizeRoles("ADMIN", "MANAGER"));
 // Categories
 router.get("/categories", getCategories);
 

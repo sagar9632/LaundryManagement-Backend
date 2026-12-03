@@ -10,7 +10,11 @@ import {
 } from "../controllers/customerController.js";
 
 const router = express.Router();
+import { authorizeRoles } from "../middleware/roleMiddleware.js";
+import { authenticateToken } from "../middleware/authMiddleware.js";
+router.use(authenticateToken);
 
+router.use(authorizeRoles("ADMIN", "MANAGER"));
 // Get all active customers
 router.get("/", getCustomers);
 
