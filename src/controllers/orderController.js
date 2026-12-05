@@ -449,10 +449,17 @@ export const getOrders = async (req, res, next) => {
                 o.grand_total,
                 o.order_status,
                 COALESCE(p.total_paid, 0) AS total_paid,
-                GREATEST(
-                    o.grand_total - COALESCE(p.total_paid, 0),
-                    0
-                ) AS balance_amount
+                CASE
+                    WHEN o.order_status = 'CANCELLED' THEN 0
+                    ELSE GREATEST(
+                        o.grand_total - COALESCE(p.total_paid, 0),
+                        0
+                    )
+                END AS balance_amount,
+
+                o.cancellation_charge_amount,
+                o.cancellation_waived_amount,
+                o.cancelled_at
              FROM orders o
              INNER JOIN customers c ON c.id = o.customer_id
              LEFT JOIN (
@@ -563,12 +570,18 @@ export const getOrderById = async (req, res, next) => {
             new Decimal(0)
         );
 
-        const grandTotal = new Decimal(order.grand_total);
-        const balance = grandTotal.minus(totalPaid);
+       const grandTotal = new Decimal(order.grand_total);
+
+        const isCancelled = order.order_status === "CANCELLED";
+
+        // Cancelled order has no outstanding collection
+        const balance = isCancelled
+            ? new Decimal(0)
+            : Decimal.max(grandTotal.minus(totalPaid), 0);
 
         let paymentStatus = "UNPAID";
 
-        if (balance.lte(0)) {
+        if (totalPaid.gte(grandTotal)) {
             paymentStatus = "PAID";
         } else if (totalPaid.gt(0)) {
             paymentStatus = "PARTIALLY_PAID";
@@ -582,9 +595,22 @@ export const getOrderById = async (req, res, next) => {
                 payments,
                 payment_summary: {
                     grand_total: grandTotal.toFixed(2),
+
                     total_paid: totalPaid.toFixed(2),
-                    balance_amount: Decimal.max(balance, 0).toFixed(2),
-                    payment_status: paymentStatus
+
+                    balance_amount: balance.toFixed(2),
+
+                    payment_status: paymentStatus,
+
+                    cancellation_charge_amount:
+                        new Decimal(order.cancellation_charge_amount || 0).toFixed(2),
+
+                    cancellation_waived_amount:
+                        new Decimal(order.cancellation_waived_amount || 0).toFixed(2),
+
+                    refund_amount: "0.00",
+
+                    outstanding_amount: balance.toFixed(2)
                 }
             }
         });
@@ -593,6 +619,8 @@ export const getOrderById = async (req, res, next) => {
         next(error);
     }
 };
+
+// UPDATE ORDER STATUS
 
 // UPDATE ORDER STATUS
 export const updateOrderStatus = async (req, res, next) => {
@@ -632,9 +660,9 @@ export const updateOrderStatus = async (req, res, next) => {
         await connection.beginTransaction();
         transactionStarted = true;
 
-        // Lock order during status update
+        // Lock order to prevent concurrent payment/status updates
         const [orders] = await connection.execute(
-            `SELECT id, order_status
+            `SELECT id, order_status, grand_total
              FROM orders
              WHERE id = ?
              FOR UPDATE`,
@@ -648,7 +676,8 @@ export const updateOrderStatus = async (req, res, next) => {
             );
         }
 
-        const oldStatus = orders[0].order_status;
+        const order = orders[0];
+        const oldStatus = order.order_status;
 
         // Allowed status transitions
         const allowedTransitions = {
@@ -683,17 +712,75 @@ export const updateOrderStatus = async (req, res, next) => {
             );
         }
 
-        // Update order
-        await connection.execute(
-            `UPDATE orders
-             SET order_status = ?,
-                 delivered_at = CASE
-                    WHEN ? = 'DELIVERED' THEN CURRENT_TIMESTAMP
-                    ELSE delivered_at
-                 END
-             WHERE id = ?`,
-            [status, status, orderId]
-        );
+        let cancellationCharge = new Decimal(0);
+        let cancellationWaived = new Decimal(0);
+        let historyRemarks = remarks || null;
+
+        if (status === "CANCELLED") {
+
+            // Get all payments already received
+            const [paymentRows] = await connection.execute(
+                `SELECT COALESCE(SUM(amount), 0) AS total_paid
+                 FROM payments
+                 WHERE order_id = ?`,
+                [orderId]
+            );
+
+            const totalPaid = new Decimal(
+                paymentRows[0].total_paid || 0
+            );
+
+            const grandTotal = new Decimal(order.grand_total);
+
+            // Entire amount received becomes cancellation charge
+            cancellationCharge = totalPaid;
+
+            // Remaining unpaid amount is waived
+            cancellationWaived = Decimal.max(
+                grandTotal.minus(totalPaid),
+                0
+            );
+
+            const cancellationRemarks =
+                remarks ||
+                "Order cancelled. Amount paid retained as cancellation charge.";
+
+            // Save cancellation financial details
+            await connection.execute(
+                `UPDATE orders
+                 SET order_status = 'CANCELLED',
+                     cancellation_charge_amount = ?,
+                     cancellation_waived_amount = ?,
+                     cancelled_at = CURRENT_TIMESTAMP,
+                     cancelled_by = ?,
+                     cancellation_remarks = ?
+                 WHERE id = ?`,
+                [
+                    cancellationCharge.toFixed(2),
+                    cancellationWaived.toFixed(2),
+                    userId,
+                    cancellationRemarks,
+                    orderId
+                ]
+            );
+
+            historyRemarks = cancellationRemarks;
+
+        } else {
+
+            // Normal status update
+            await connection.execute(
+                `UPDATE orders
+                 SET order_status = ?,
+                     delivered_at = CASE
+                        WHEN ? = 'DELIVERED'
+                        THEN CURRENT_TIMESTAMP
+                        ELSE delivered_at
+                     END
+                 WHERE id = ?`,
+                [status, status, orderId]
+            );
+        }
 
         // Save status history
         await connection.execute(
@@ -710,7 +797,7 @@ export const updateOrderStatus = async (req, res, next) => {
                 oldStatus,
                 status,
                 userId,
-                remarks || null
+                historyRemarks
             ]
         );
 
@@ -719,11 +806,25 @@ export const updateOrderStatus = async (req, res, next) => {
 
         return res.status(200).json({
             success: true,
-            message: "Order status updated successfully",
+            message: status === "CANCELLED"
+                ? "Order cancelled successfully. Payment retained as cancellation charge."
+                : "Order status updated successfully",
+
             data: {
                 order_id: orderId,
                 old_status: oldStatus,
-                new_status: status
+                new_status: status,
+
+                ...(status === "CANCELLED" && {
+                    cancellation_charge_amount:
+                        cancellationCharge.toFixed(2),
+
+                    cancellation_waived_amount:
+                        cancellationWaived.toFixed(2),
+
+                    refund_amount: "0.00",
+                    outstanding_amount: "0.00"
+                })
             }
         });
 
@@ -738,6 +839,7 @@ export const updateOrderStatus = async (req, res, next) => {
         connection.release();
     }
 };
+
 
 // GET ORDER STATUS HISTORY
 export const getOrderStatusHistory = async (req, res, next) => {
